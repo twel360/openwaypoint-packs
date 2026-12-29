@@ -1,5 +1,5 @@
 """Hands a group's Valhalla tiles out by state. A tile that touches two states goes to both."""
-import json, sys, tarfile
+import sys, tarfile
 from pathlib import Path
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
@@ -43,7 +43,6 @@ for poly in sorted(osm.glob("*.poly")):
     with tarfile.open(out / f"{state}-routing.tar", "w") as tar:
         for rel in mine:
             tar.add(tiles / rel, rel.as_posix())
-    (out / f"{state}-tiles.json").write_text(json.dumps([r.as_posix() for r in mine]))
     for rel in mine:
         used.setdefault(rel, []).append(state)
     print(f"{state}: {len(mine)} tiles, {(out / f'{state}-routing.tar').stat().st_size / 2**20:.0f} MB")
