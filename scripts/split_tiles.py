@@ -33,17 +33,25 @@ def tile_box(rel):
     return box(west, south, west + size, south + size)
 
 
-tiles, osm, out = map(Path, sys.argv[1:4])
-out.mkdir(exist_ok=True)
-files = {p.relative_to(tiles): tile_box(p.relative_to(tiles)) for p in sorted(tiles.rglob("*.gph")) if p.relative_to(tiles).parts[0] in "012"}
-used = {}
-for poly in sorted(osm.glob("*.poly")):
-    state, shape = poly.stem, prep(read_poly(poly))
-    mine = [rel for rel, area in files.items() if shape.intersects(area)]
-    with tarfile.open(out / f"{state}-routing.tar", "w") as tar:
+def main():
+    tiles, osm, out = map(Path, sys.argv[1:4])
+    out.mkdir(exist_ok=True)
+    files = {p.relative_to(tiles): tile_box(p.relative_to(tiles)) for p in sorted(tiles.rglob("*.gph")) if p.relative_to(tiles).parts[0] in "012"}
+    used = {}
+    for poly in sorted(osm.glob("*.poly")):
+        state, shape = poly.stem, prep(read_poly(poly))
+        mine = [rel for rel, area in files.items() if shape.intersects(area)]
+        with tarfile.open(out / f"{state}-routing.tar", "w") as tar:
+            for rel in mine:
+                tar.add(tiles / rel, rel.as_posix())
         for rel in mine:
-            tar.add(tiles / rel, rel.as_posix())
-    for rel in mine:
-        used.setdefault(rel, []).append(state)
-    print(f"{state}: {len(mine)} tiles, {(out / f'{state}-routing.tar').stat().st_size / 2**20:.0f} MB")
-print(f"{len(files)} tiles built, {sum(len(s) > 1 for s in used.values())} shared, {len(files) - len(used)} outside every state")
+            used.setdefault(rel, []).append(state)
+        print(f"{state}: {len(mine)} tiles, {(out / f'{state}-routing.tar').stat().st_size / 2**20:.0f} MB")
+    print(f"{len(files)} tiles built, {sum(len(s) > 1 for s in used.values())} shared, {len(files) - len(used)} outside every state")
+    big = [p.name for p in out.glob("*.tar") if p.stat().st_size >= 2**31]
+    if big:
+        sys.exit(f"Over GitHub's 2 GB file limit: {big}")
+
+
+if __name__ == "__main__":
+    main()

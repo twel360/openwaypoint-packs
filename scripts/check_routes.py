@@ -65,21 +65,26 @@ def server(a, b):
         print(f"server: {error}", file=sys.stderr)
 
 
-states = sorted(p.name.removesuffix("-routing.tar") for p in out.glob("*-routing.tar"))
-routes = [(a, b) for a, b in ROUTES if P[a][0] in states and P[b][0] in states]
-untested = set(states) - {P[x][0] for pair in routes for x in pair}
-if untested:
-    sys.exit(f"Add test routes for {sorted(untested)}")
-config("whole", "/data/tiles")
-use("joined", states)
-bad = 0
-print("| Route | Whole build | Split and rejoined | Same | Public server |\n|---|---|---|---|---|")
-show = lambda r: f"{r[0]:.1f} km, {r[1] / 60:.1f} min" if isinstance(r, tuple) else r
-for a, b in routes:
-    whole, joined, online = route("whole", a, b), route("joined", a, b), server(a, b)
-    same = isinstance(whole, tuple) and whole == joined
-    off = (whole[1] / online - 1) * 100 if same and online else None
-    bad += not same or (off is not None and abs(off) > 5)
-    print(f"| {a} → {b} | {show(whole)} | {show(joined)} | {'yes' if same else '**NO**'} | {'no answer' if off is None else f'{off:+.1f}%'} |", flush=True)
-print(f"\n{bad} of {len(routes)} routes failed")
-sys.exit(1 if bad else 0)
+def main():
+    states = sorted(p.name.removesuffix("-routing.tar") for p in out.glob("*-routing.tar"))
+    routes = [(a, b) for a, b in ROUTES if P[a][0] in states and P[b][0] in states]
+    untested = set(states) - {P[x][0] for pair in routes for x in pair}
+    if untested:
+        sys.exit(f"Add test routes for {sorted(untested)}")
+    config("whole", "/data/tiles")
+    use("joined", states)
+    bad = 0
+    print("| Route | Whole build | Split and rejoined | Same | Public server |\n|---|---|---|---|---|")
+    show = lambda r: f"{r[0]:.1f} km, {r[1] / 60:.1f} min" if isinstance(r, tuple) else r
+    for a, b in routes:
+        whole, joined, online = route("whole", a, b), route("joined", a, b), server(a, b)
+        same = isinstance(whole, tuple) and whole == joined
+        off = (whole[1] / online - 1) * 100 if same and online else None
+        bad += not same or (off is not None and abs(off) > 5)
+        print(f"| {a} → {b} | {show(whole)} | {show(joined)} | {'yes' if same else '**NO**'} | {'no answer' if off is None else f'{off:+.1f}%'} |", flush=True)
+    print(f"\n{bad} of {len(routes)} routes failed")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

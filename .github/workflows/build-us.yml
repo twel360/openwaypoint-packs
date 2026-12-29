@@ -1,0 +1,148 @@
+# Builds every US state as one group, so any states fit together and routes can cross any border.
+# "Build states" does the same for a few states and is quicker for trying things out.
+name: Build whole US
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build id and pre-release name, new for every build (e.g. us-2026-12-29)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  GEOFABRIK: https://download.geofabrik.de/north-america
+  VALHALLA: ghcr.io/valhalla/valhalla:3.9.3
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download the US once
+        run: |
+          mkdir osm
+          curl -fsSL --retry 5 --retry-delay 60 -C - -o osm/group.osm.pbf "$GEOFABRIK/us-latest.osm.pbf"
+          for s in $(jq -r '.states[].name | ascii_downcase | gsub(" "; "-")' data/us_states.json); do
+            curl -fsSL --retry 5 --retry-delay 30 -o "osm/$s.poly" "$GEOFABRIK/us/$s.poly"
+          done
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          osmium fileinfo -g header.option.timestamp osm/group.osm.pbf | cut -c1-10 > osm/date.txt
+          grep -E '^20[0-9]{2}-[0-9]{2}-[0-9]{2}$' osm/date.txt
+          ls osm/*.poly | wc -l; ls -la osm/group.osm.pbf
+      - uses: actions/upload-artifact@v4
+        with: { name: osm, path: osm, compression-level: 0, retention-days: 1 }
+
+  routing:
+    needs: extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - &space
+        name: Make room (this machine is thrown away afterwards)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: osm, path: data/osm }
+      - name: Build road tiles
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool python3-shapely time
+          curl -fsSL -o data/default_speeds.json https://raw.githubusercontent.com/OpenStreetMapSpeeds/schema/master/default_speeds.json
+          valhalla() { docker run --rm -v "$PWD/data:/data" -w /data --entrypoint /bin/bash "$VALHALLA" -ec "$1"; }
+          (while sleep 300; do free -m | sed -n 2p; df -h / | tail -1; done) & WATCH=$!
+          valhalla '
+            valhalla_build_config --mjolnir-tile-dir /data/tiles --mjolnir-tile-extract /data/none.tar \
+              --mjolnir-timezone /data/tz.sqlite --mjolnir-admin /data/admins.sqlite \
+              --mjolnir-default-speeds-config /data/default_speeds.json > /data/valhalla.json
+            valhalla_build_timezones > /data/tz.sqlite
+            valhalla_build_admins -c /data/valhalla.json /data/osm/group.osm.pbf'
+          sudo chown -R "$USER" data
+          python3 scripts/admin_supplement.py write data/admins.sqlite data/osm data/borders.osm
+          if [ -f data/borders.osm ]; then
+            osmium cat data/borders.osm -o data/borders.osm.pbf
+            rm data/admins.sqlite
+            valhalla 'valhalla_build_admins -c /data/valhalla.json /data/osm/group.osm.pbf /data/borders.osm.pbf'
+          fi
+          python3 scripts/admin_supplement.py check data/admins.sqlite data/osm
+          valhalla 'valhalla_build_tiles -c /data/valhalla.json /data/osm/group.osm.pbf'
+          kill $WATCH
+          sudo chown -R "$USER" data
+          rm data/osm/group.osm.pbf
+          du -sh data/tiles; df -h /
+      - name: Split by state
+        run: |
+          python3 scripts/split_tiles.py data/tiles data/osm out
+          cp data/osm/date.txt out/date.txt
+      - name: Check
+        run: set -o pipefail; python3 scripts/check_us.py data out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: pack-routing, path: out, compression-level: 0, retention-days: 3 }
+
+  map:
+    needs: extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - *space
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: osm, path: data/osm }
+      - name: Build one US map
+        run: |
+          (while sleep 300; do free -m | sed -n 2p; df -h / | tail -1; done) & WATCH=$!
+          docker run --rm -e JAVA_TOOL_OPTIONS="-Xmx10g" -v "$PWD/data:/data" ghcr.io/onthegomap/planetiler:latest \
+            --osm-path=/data/osm/group.osm.pbf --download --maxzoom=14 --output=/data/us.pmtiles --force \
+            --storage=mmap --nodemap-type=sparsearray --compress-temp-files --free-osm-after-read
+          kill $WATCH
+          sudo chown -R "$USER" data; sudo rm -rf data/tmp data/sources; ls -la data; df -h /
+      - name: Cut out each state
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-shapely
+          mkdir out data/regions && python3 scripts/regions.py data/osm data/regions
+          for g in data/regions/*.geojson; do
+            s=$(basename "$g" .geojson)
+            docker run --rm -v "$PWD:/w" -w /w ghcr.io/protomaps/go-pmtiles:latest extract data/us.pmtiles "out/$s-map.pmtiles" --region="$g" > /dev/null
+          done
+          sudo chown -R "$USER" out; ls -la out | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(ls out | wc -l)" = "$(ls data/regions | wc -l)"
+          test -z "$(find out -size +2047M)"
+      - uses: actions/upload-artifact@v4
+        with: { name: pack-map, path: out, compression-level: 0, retention-days: 3 }
+
+  publish:
+    needs: [routing, map]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency: { group: publish, cancel-in-progress: false }
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - *space
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { pattern: pack-*, path: out, merge-multiple: true }
+      - name: Publish the files, then the list
+        run: |
+          mv out/date.txt . && (cd out && sha256sum * > ../SHA256SUMS)
+          # A pre-release is never "latest", which is the release 2.1.x downloads its pack from.
+          gh release create "$TAG" --prerelease --latest=false --title "$TAG: every US state" --notes "State files for OpenWaypoint.
+
+          Contains data © OpenStreetMap contributors (ODbL 1.0), https://www.openstreetmap.org/copyright. Map tiles © OpenMapTiles."
+          for f in out/* SHA256SUMS; do
+            gh release upload "$TAG" "$f" --clobber || { sleep 60; gh release upload "$TAG" "$f" --clobber; }
+          done
+          gh release view states >/dev/null 2>&1 || gh release create states --prerelease --latest=false \
+            --title "State list" --notes "index.json lists the newest files for each state. OpenWaypoint reads this."
+          echo '{"format":1,"states":[]}' > index.json
+          python3 scripts/update_index.py index.json out "$TAG" "$(cat date.txt)" "https://github.com/$GH_REPO/releases/download/$TAG"
+          gh release upload states index.json --clobber
