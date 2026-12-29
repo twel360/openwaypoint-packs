@@ -103,7 +103,7 @@ jobs:
           (while sleep 300; do free -m | sed -n 2p; df -h / | tail -1; done) & WATCH=$!
           docker run --rm -e JAVA_TOOL_OPTIONS="-Xmx10g" -v "$PWD/data:/data" ghcr.io/onthegomap/planetiler:latest \
             --osm-path=/data/osm/group.osm.pbf --download --maxzoom=14 --output=/data/us.pmtiles --force \
-            --storage=mmap --nodemap-type=sparsearray --compress-temp-files --free-osm-after-read
+            --storage=mmap --nodemap-type=sparsearray --compress-temp --free-osm-after-read
           kill $WATCH
           sudo chown -R "$USER" data; sudo rm -rf data/tmp data/sources; ls -la data; df -h /
       - name: Cut out each state
