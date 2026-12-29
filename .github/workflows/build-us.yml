@@ -6,8 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Build id and pre-release name, new for every build (e.g. us-2026-12-29)"
-        required: true
+        description: "Build id and pre-release name, new for every build (empty: us-<today>)"
+        required: false
+  schedule:
+    # Every three months: 15 March, June, September and December.
+    # keep-schedule.yml stops GitHub from switching this off when the repo is quiet.
+    - cron: "23 9 15 3,6,9,12 *"
 
 permissions:
   contents: read
@@ -133,6 +137,7 @@ jobs:
         with: { pattern: pack-*, path: out, merge-multiple: true }
       - name: Publish the files, then the list
         run: |
+          TAG=${TAG:-us-$(date -u +%F)}
           mv out/date.txt . && (cd out && sha256sum * > ../SHA256SUMS)
           # A pre-release is never "latest", which is the release 2.1.x downloads its pack from.
           gh release create "$TAG" --prerelease --latest=false --title "$TAG: every US state" --notes "State files for OpenWaypoint.
