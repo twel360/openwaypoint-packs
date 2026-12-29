@@ -1,0 +1,129 @@
+# Builds offline packs (routing + map) for a group of US states.
+#
+# The states in one run are built together and then split. Valhalla's road tiles point at roads in the
+# next tile by number, and those numbers only match within one build, so this is what lets a route cross
+# from one state's files into another's.
+#
+# Run from the Actions tab. Results go to a pre-release, which the app never downloads by itself.
+name: Build states
+
+on:
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "Geofabrik state names, comma separated (built as one group)"
+        required: true
+        default: "oregon,washington"
+      tag:
+        description: "Pre-release to publish to"
+        required: true
+        default: "test-or-wa"
+
+permissions:
+  contents: read
+
+env:
+  GEOFABRIK: https://download.geofabrik.de/north-america/us
+  VALHALLA: ghcr.io/valhalla/valhalla:3.9.3
+  STATES: ${{ inputs.states }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  extracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - name: Check the state names
+        id: list
+        run: |
+          [[ "$STATES" =~ ^[a-z-]+(,[a-z-]+)*$ ]] || { echo "Bad state list"; exit 1; }
+          echo "list=$(jq -cn --arg s "$STATES" '$s | split(",")')" >> "$GITHUB_OUTPUT"
+      - name: Download each extract once
+        run: |
+          mkdir -p osm
+          for s in ${STATES//,/ }; do
+            curl -fsSL --retry 5 --retry-delay 30 -o "osm/$s.osm.pbf" "$GEOFABRIK/$s-latest.osm.pbf"
+            curl -fsSL --retry 5 --retry-delay 30 -o "osm/$s.poly" "$GEOFABRIK/$s.poly"
+          done
+          ls -la osm
+      - uses: actions/upload-artifact@v4
+        with: { name: osm, path: osm, compression-level: 0, retention-days: 1 }
+
+  routing:
+    needs: extracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: osm, path: data/osm }
+      - name: Merge the states
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool python3-shapely time
+          osmium merge data/osm/*.osm.pbf -o data/group.osm.pbf
+          curl -fsSL -o data/default_speeds.json https://raw.githubusercontent.com/OpenStreetMapSpeeds/schema/master/default_speeds.json
+      - name: Build road tiles
+        run: |
+          /usr/bin/time -v docker run --rm -v "$PWD/data:/data" -w /data --entrypoint /bin/bash "$VALHALLA" -ec '
+            valhalla_build_config --mjolnir-tile-dir /data/tiles --mjolnir-tile-extract /data/none.tar \
+              --mjolnir-timezone /data/tz.sqlite --mjolnir-admin /data/admins.sqlite \
+              --mjolnir-default-speeds-config /data/default_speeds.json > /data/valhalla.json
+            valhalla_build_timezones > /data/tz.sqlite
+            valhalla_build_admins -c /data/valhalla.json /data/group.osm.pbf
+            valhalla_build_tiles -c /data/valhalla.json /data/group.osm.pbf'
+          sudo chown -R "$USER" data
+          du -sh data/tiles; df -h .
+      - name: Split by state
+        run: python3 scripts/split_tiles.py data/tiles data/osm out
+      - name: Check routes across the split
+        run: set -o pipefail; python3 scripts/check_routes.py data out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: pack-routing, path: out, compression-level: 0, retention-days: 3 }
+
+  map:
+    needs: extracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        state: ${{ fromJson(needs.extracts.outputs.list) }}
+    env:
+      STATE: ${{ matrix.state }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: osm, path: data/osm }
+      - name: Build the map file
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq time
+          mkdir -p out
+          /usr/bin/time -v docker run --rm -e JAVA_TOOL_OPTIONS="-Xmx10g" -v "$PWD/data:/data" ghcr.io/onthegomap/planetiler:latest \
+            --osm-path="/data/osm/$STATE.osm.pbf" --polygon="/data/osm/$STATE.poly" --download \
+            --maxzoom=14 --output="/data/$STATE-map.pmtiles" --force
+          cp "data/$STATE-map.pmtiles" out/
+          ls -la out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: "pack-map-${{ matrix.state }}", path: out, compression-level: 0, retention-days: 3 }
+
+  publish:
+    needs: [routing, map]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: pack-*, path: out, merge-multiple: true }
+      - run: |
+          cd out && sha256sum * | tee SHA256SUMS
+          # A pre-release is never "latest", which is the release the app downloads from.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --latest=false \
+            --title "Test build: $STATES" --notes "Test files, not used by the app.
+
+          Contains data © OpenStreetMap contributors (ODbL 1.0), https://www.openstreetmap.org/copyright. Map tiles © OpenMapTiles."
+          gh release upload "$TAG" * --clobber
